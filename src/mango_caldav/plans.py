@@ -5,6 +5,7 @@ import time
 import uuid
 
 from . import planning as p
+from .backend import MissingResource
 from .planning import Calendar, a, check, datetime, dt
 from .planning import timedelta as D
 
@@ -13,7 +14,7 @@ HELP = """🗓 /plan 计划（北京时间，预览不会写日历）
 /plan 预览 名称 | 日程 YYYY-MM-DD 14:00-15:00 标题 提前30分钟 共4周 | 待办 YYYY-MM-DD 18:00 标题
 日程默认提前30分钟，可写“不提醒”；待办需截止时刻，默认不提醒。“共4周”指每隔7天一次，共4次（含首次）。最多48项，未来一年内。
 日程末尾可填 地点=@别名 或 地点=名称 地址=街道 备注=事项 链接=https://… 地图=https://…
-/plan 列表 · 详情 1 · 待确认
+/plan 列表 · 详情 1 · 待确认 · 核查 1（中断后仅读取，余项重新确认）
 /plan 延期 1 7天 · 撤销 1 · 恢复 1
 仅处理未来未完成项；撤销标记取消，不删除。跨端改动会阻止整组操作。
 本人终端10分钟内 /plan 确认 四位码 或 /plan 取消 四位码。"""
@@ -160,10 +161,16 @@ def prepare(g, op, days):
         selected and (op != "创建" or len(selected) == len(g["items"])),
         "没有可操作的未来项目，或创建时间已过。",
     )
+    validate_subset(new, selected, op)
+    return new, selected
+
+
+def validate_subset(new, selected, op):
+    now = a.now()
     subset = [new["items"][j] for j in selected]
     check(
         all(
-            when(x) <= now + D(days=366)
+            now < when(x) <= now + D(days=366)
             and (x["off"] or when(x) - D(minutes=x["alarm"] or 0) > now)
             for x in subset
         ),
@@ -178,7 +185,9 @@ def prepare(g, op, days):
             for r in p.snapshot(lo, (hi - lo).days + 1, a.dav, a.root)
             if r["path"] not in ignore and not r["closed"]
         ]
-        tasks = {(r["title"], r["end"]) for r in rows if not r["event"]}
+        tasks = {
+            (r["title"], r["end"]) for r in rows if not r["event"] and not r["all_day"]
+        }
         busy = [(r["start"], r["end"]) for r in rows if r["event"] and r["busy"]]
         bad = []
         for j in selected:
@@ -195,7 +204,119 @@ def prepare(g, op, days):
                     bad.append(label(x))
                 tasks.add(k)
         check(not bad, "⚠️ 时间冲突或重复，未生成确认码：\n" + "\n".join(bad))
-    return new, selected
+
+
+def equivalent(cal, item):
+    # Account for generated timestamps only. Never adopt arbitrary remote edits.
+    expected = Calendar.from_ical(render(item))
+    actual = copy.deepcopy(cal)
+    for c in (actual, expected):
+        for component in c.subcomponents:
+            component.pop("DTSTAMP", None)
+    return actual.to_ical() == expected.to_ical()
+
+
+def audit(track):
+    journal = track["journal"]
+    target = copy.deepcopy(journal["target"])
+    existing = {item["uid"]: item for item in track["items"]}
+    remaining = []
+    lines = []
+    blocked = False
+    for j in journal["selected"]:
+        x = target["items"][j]
+        old = existing.get(x["uid"])
+        done = j in journal["done"]
+        attempted = journal.get("attempt") == j
+        verdict = "其他端已改或状态不符"
+        try:
+            cal, _, tag = current(x)
+        except MissingResource:
+            if journal["op"] == "创建" and not done:
+                remaining.append(j)
+                verdict = "尚未写入"
+            else:
+                blocked = True
+                verdict = "原资源缺失"
+        except Exception:
+            blocked = True
+            verdict = "读取失败，结果未知"
+        else:
+            if (
+                (done or attempted)
+                and equivalent(cal, x)
+                and (not done or tag == old["tag"])
+            ):
+                x["tag"] = tag
+                verdict = "已核实"
+            elif not done and old and old["tag"] == tag and equivalent(cal, old):
+                remaining.append(j)
+                verdict = "尚未变更"
+            else:
+                blocked = True
+        lines.append(f"{j + 1}. {verdict} · " + label(x))
+    return target, remaining, blocked, "\n".join(lines)
+
+
+def checkpoint(track, target, done):
+    # Keep the original item until its replacement is verified. A creation
+    # can have holes after timeouts, so use original indices rather than append.
+    journal = track["journal"]
+    journal["done"] = sorted(done)
+    journal["target"] = copy.deepcopy(target)
+    old = {x["uid"]: x for x in track["items"]}
+    track["items"] = [
+        x if j in done else old[x["uid"]]
+        for j, x in enumerate(target["items"])
+        if j in done or x["uid"] in old
+    ]
+    track.pop("inflight", None)
+    journal.pop("attempt", None)
+    track["status"] = f"中断待核查 {len(done)}/{len(journal['selected'])}"
+
+
+def finish(track):
+    journal = track.pop("journal")
+    track.pop("inflight", None)
+    track["items"] = journal["target"]["items"]
+    track["status"] = f"最近{journal['op']} {len(journal['selected'])} 项"
+
+
+def apply_items(st, key, track, target, sel):
+    journal = track["journal"]
+    done = set(journal["selected"]) - set(sel)
+    checkpoint(track, target, done)
+    try:
+        for j in sel:
+            x = target["items"][j]
+            journal["attempt"] = j
+            track["inflight"] = x
+            a.save(STATE, st)
+            a.dav(
+                "PUT",
+                path(x),
+                render(x),
+                {
+                    "Content-Type": "text/calendar",
+                    **({"If-Match": x["tag"]} if x["tag"] else {"If-None-Match": "*"}),
+                },
+            )
+            cal, _, tag = current(x)
+            check(equivalent(cal, x), "读回不符")
+            x["tag"] = tag
+            done.add(j)
+            checkpoint(track, target, done)
+            a.save(STATE, st)
+    except Exception:
+        total = len(journal["selected"])
+        verified = len(done) - (total - len(sel))
+        return (
+            f"⚠️ 计划 [{key}] 本次已核实 {verified}/{len(sel)}，整组累计 {len(done)}/{total}。"
+            f"余项未核实或未执行。请先 /plan 核查 {key}，不要重试。"
+        )
+    finish(track)
+    a.save(STATE, st)
+    return f"✅ 计划 [{key}] {journal['op']} {len(sel)} 项，已逐项回读。"
 
 
 def execute(cmd, channel, source):
@@ -244,69 +365,28 @@ def execute(cmd, channel, source):
         op = v["op"]
         g = v["base"]
         check(not key or g == groups.get(key), "计划已变动，重新预览。")
-        new, sel = prepare(g, op, v["days"])
-        check(sel == v["sel"] and new == v["next"], "范围变化，请重新预览。")
-        key = key or str(len(groups) + 1)
-        track = groups.setdefault(key, {"name": g["name"], "items": []})
-        n = 0
-        try:
-            for j in sel:
-                x = new["items"][j]
-                track["status"] = (
-                    f"待核查：{op}已验证{n}/{len(sel)}，第{j + 1}项结果未知"
-                )
-                track["inflight"] = x
-                a.save(STATE, st)
-                a.dav(
-                    "PUT",
-                    path(x),
-                    render(x),
-                    {
-                        "Content-Type": "text/calendar",
-                        **(
-                            {"If-Match": x["tag"]}
-                            if x["tag"]
-                            else {"If-None-Match": "*"}
-                        ),
-                    },
-                )
-                _, z, tag = current(x)
-                expected = Calendar.from_ical(render(x)).walk(z.name)[0]
-                check(
-                    a.places.read(z) == a.places.read(expected)
-                    and all(
-                        z.get(k) == expected.get(k)
-                        for k in ("STATUS", "SUMMARY", "SEQUENCE")
-                    )
-                    and all(
-                        p.value(z, k) == p.value(expected, k)
-                        for k in ("DTSTART", "DTEND", "DUE")
-                    )
-                    and [b.to_ical() for b in z.walk("VALARM")]
-                    == [b.to_ical() for b in expected.walk("VALARM")],
-                    "读回不符",
-                )
-                x["tag"] = tag
-                if op == "创建":
-                    track["items"].append(x)
-                else:
-                    track["items"][j] = x
-                n += 1
-                track.pop("inflight")
-                track["status"] = f"中断待核查 {n}/{len(sel)}"
-                a.save(STATE, st)
-        except Exception:
-            return f"⚠️ 计划 [{key}] 已核实 {n}/{len(sel)}，余项未核实或未执行。请查详情和客户端，不要重试。"
-        track["status"] = f"最近{op} {n} 项"
-        a.save(STATE, st)
-        return f"✅ 计划 [{key}] {op} {n} 项，已逐项回读。"
+        if op == "核查":
+            track = groups[key]
+            new, sel, blocked, _ = audit(track)
+            check(
+                not blocked and sel == v["sel"] and new == v["next"],
+                "远端状态变化，请重新核查。",
+            )
+            validate_subset(new, sel, track["journal"]["op"])
+        else:
+            new, sel = prepare(g, op, v["days"])
+            check(sel == v["sel"] and new == v["next"], "范围变化，请重新预览。")
+            key = key or str(len(groups) + 1)
+            track = groups.setdefault(key, {"name": g["name"], "items": []})
+            track["journal"] = {"op": op, "selected": sel}
+        return apply_items(st, key, track, new, sel)
     if cmd.startswith("预览 "):
         g = parse(cmd[3:])
         op = "创建"
         key = ""
         days = 0
     else:
-        m = re.fullmatch(r"(详情|延期|撤销|恢复) +(\d+)(?: +(\d{1,3})天)?", cmd)
+        m = re.fullmatch(r"(详情|延期|撤销|恢复|核查) +(\d+)(?: +(\d{1,3})天)?", cmd)
         check(m and (m[1] == "延期") == bool(m[3]), HELP)
         op, key = m[1], m[2]
         days = int(m[3] or 0)
@@ -336,17 +416,43 @@ def execute(cmd, channel, source):
             if "inflight" in g:
                 out.append("结果未知 " + label(g["inflight"]))
             return "\n".join(out)
-        check("核查" not in g["status"], "中断的计划须先人工核查。")
-    new, sel = prepare(g, op, days)
-    preview = (
-        f"📋 {op} "
-        + g["name"]
-        + (f" [{key}]" if key else "")
-        + (f" +{days}天" if days else "")
-        + f" · {len(sel)}项，北京时间，未写入\n"
-        + "\n".join(label(new["items"][j]) for j in sel)
-        + f"\n跳过 {len(g['items']) - len(sel)} 项。撤销仅标记取消，不删除。"
-    )
+        if op != "核查":
+            check(
+                "核查" not in g["status"] and "journal" not in g,
+                "中断的计划须先人工核查。",
+            )
+    if op == "核查":
+        check(
+            "journal" in g,
+            "没有可续作的执行日志。旧版中断记录请逐项核对客户端，不可强制解锁。",
+        )
+        new, sel, blocked, report = audit(g)
+        if blocked:
+            return report + "\n存在不明状态，停止续作，不覆盖其他端。"
+        if not sel:
+            checkpoint(g, new, set(g["journal"]["selected"]))
+            finish(g)
+            a.save(STATE, st)
+            return report + "\n✅ 全部已核实，仅恢复本机记录，未写入远端。"
+        validate_subset(new, sel, g["journal"]["op"])
+        preview = (
+            report
+            + f"\n📋 续作 [{key}] "
+            + g["journal"]["op"]
+            + f"，仅以下 {len(sel)} 项，尚未写入：\n"
+            + "\n".join(label(new["items"][j]) for j in sel)
+        )
+    else:
+        new, sel = prepare(g, op, days)
+        preview = (
+            f"📋 {op} "
+            + g["name"]
+            + (f" [{key}]" if key else "")
+            + (f" +{days}天" if days else "")
+            + f" · {len(sel)}项，北京时间，未写入\n"
+            + "\n".join(label(new["items"][j]) for j in sel)
+            + f"\n跳过 {len(g['items']) - len(sel)} 项。撤销仅标记取消，不删除。"
+        )
     pool = [str(n) for n in range(1000, 10000) if str(n) not in used]
     check(pool, "暂无可用确认码。")
     code = secrets.choice(pool)

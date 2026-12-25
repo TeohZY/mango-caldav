@@ -1,6 +1,7 @@
 import re
 import secrets
 import time
+from datetime import date
 
 from . import planning as p
 from .planning import Calendar, a, check, datetime, dt, timedelta
@@ -35,15 +36,6 @@ def parse(text):
     if alarm:
         minutes = int(alarm[1])
         text = text[: alarm.start()]
-        check(
-            isinstance(due, datetime) and due - timedelta(minutes=minutes) > a.now(),
-            "请指定准确截止时间，提醒时间须在未来",
-        )
-    check(
-        not due
-        or (due > a.now() if isinstance(due, datetime) else due >= a.now().date()),
-        "截止时间已过",
-    )
     check(
         text.strip()
         and not re.search(
@@ -137,18 +129,20 @@ def execute(cmd, channel, source):
                 (
                     datetime.fromisoformat(when)
                     if "T" in when
-                    else p.date.fromisoformat(when)
+                    else date.fromisoformat(when)
                 )
                 if when
                 else None
             )
-            check(not isinstance(due, datetime) or due > a.now(), "截止时间已过。")
+
         else:
             title, due, mins = parse(cmd[2:].strip())
+        p.validate_task(title, due, mins)
         check(
             not any(
                 not r["closed"]
                 and r["title"] == title
+                and r["all_day"] == (type(due) is date)
                 and r["end"] == (dt(due) if due else None)
                 for r in rows
             ),

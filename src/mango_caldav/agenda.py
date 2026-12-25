@@ -8,18 +8,15 @@ import sys
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import recurring_ical_events as rec
-from defusedxml import ElementTree as ET
 from icalendar import Alarm, Calendar, Event
 
-from . import places
+from . import places, report
 from .backend import dav, home, root
 
 Z = ZoneInfo("Asia/Shanghai")
-UTC = UTC
 now = lambda: datetime.now(Z)
 helptext = "用法：/cal 今天（明天、本周、YYYY-MM-DD）｜/cal 加 明天下午三点 开会｜/cal 加 2027-01-10 15:00-16:00 开会 提前30分钟｜/cal 改 编号 明天 16:00 开会｜/cal 删 编号｜/cal 回收站｜/cal 恢复 编号｜/cal 待确认｜/cal 确认 确认码｜/cal 取消 确认码。默认时长60分钟，提前30分钟提醒，北京时间。"
 
@@ -38,23 +35,8 @@ def dt(v):
 
 
 def events(a, b, details=None):
-    stamp = lambda d: d.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    body = f'<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="{stamp(a)}" end="{stamp(b)}"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
     rows = []
-    for r in ET.fromstring(
-        dav("REPORT", root, body.encode(), {"Depth": "1"})[0]
-    ).findall("{DAV:}response"):
-        raw = r.findtext(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
-        tag = r.findtext(".//{DAV:}getetag")
-        path = urlsplit(r.findtext("{DAV:}href")).path
-        check(
-            raw
-            and tag
-            and unquote(path).startswith(root)
-            and "/" not in unquote(path)[len(root) :]
-            and ".." not in unquote(path),
-            "无法安全识别日历条目",
-        )
+    for path, tag, raw in report.query(dav, root, "VEVENT", a, b):
         cal = Calendar.from_ical(raw)
         key = hashlib.sha256(path.encode()).hexdigest()[:10]
         for e in rec.of(cal).between(a, b):

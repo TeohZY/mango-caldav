@@ -54,6 +54,10 @@ def password():
     return value
 
 
+class MissingResource(ValueError):
+    """Only a confirmed 404 on a GET, not a transport error."""
+
+
 def dav(method, path, body=b"", headers=None):
     validate()
     if (
@@ -87,6 +91,8 @@ def dav(method, path, body=b"", headers=None):
             },
         )
         res = conn.getresponse()
+        if method == "GET" and res.status == 404:
+            raise MissingResource("CalDAV HTTP 404，未找到日历资源。")
         if (
             res.status
             not in {

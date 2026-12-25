@@ -2,14 +2,13 @@
 
 import hashlib
 import json
-import re
 import uuid
 from datetime import datetime, timedelta
-from urllib.parse import unquote
 
 from icalendar import Alarm, Calendar, Todo
 
 from . import agenda as a
+from . import report
 from .agenda import UTC, check, dt
 
 
@@ -26,27 +25,7 @@ def value(x, k):
 
 
 def fetch(dav, root, kind, lo, hi):
-    stamp = lambda t: t.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    interval = (
-        f'<C:time-range start="{stamp(lo)}" end="{stamp(hi)}"/>'
-        if kind == "VEVENT"
-        else ""
-    )
-    xml = f'<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{kind}">{interval}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
-    raw, _ = dav("REPORT", root, xml.encode(), {"Depth": "1"})
-    for obj in a.ET.fromstring(raw).findall("{DAV:}response"):
-        path = obj.findtext("{DAV:}href")
-        tag = obj.findtext(".//{DAV:}getetag")
-        body = obj.findtext(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
-        check(
-            path
-            and tag
-            and body
-            and path.startswith(root)
-            and re.fullmatch("[a-zA-Z0-9_.@+-]+", unquote(path[len(root) :]))
-            and ".." not in unquote(path),
-            "日历数据异常，停止整批处理",
-        )
+    for path, tag, body in report.query(dav, root, kind, lo, hi):
         cal = Calendar.from_ical(body)
         series = any(
             "RRULE" in z or "RDATE" in z or "RECURRENCE-ID" in z for z in cal.walk(kind)
@@ -118,8 +97,24 @@ def snapshot(day, days=1, dav=a.dav, root=a.root):
     ]
 
 
+def validate_task(title, due, minutes):
+    check(title and clean(title) == title, "标题须在 180 字以内，不能包含连续空白。")
+    now = a.now()
+    if isinstance(due, datetime):
+        check(due.tzinfo and due > now, "截止时间已过或缺少时区。")
+    elif due is not None:
+        check(due >= now.date(), "截止日期已过。")
+    if minutes is not None:
+        check(
+            isinstance(due, datetime)
+            and 0 <= minutes <= 43200
+            and due - timedelta(minutes=minutes) > now,
+            "提醒须在未来，需明确截止时刻且最多提前 30 天。",
+        )
+
+
 def task_bytes(title, due=None, minutes=None):
-    check(title and clean(title) == title, "检查标题")
+    validate_task(title, due, minutes)
     uid = str(uuid.uuid4())
     c = Calendar()
     c.add("VERSION", "2.0")
