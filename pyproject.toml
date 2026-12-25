@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mango-caldav"
+version = "0.1.0"
+description = "CalDAV events, tasks and reviewable weekly plans for personal AI assistants"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["icalendar>=7.3,<8", "recurring-ical-events>=3.10,<4", "defusedxml>=0.7,<1", "tzdata>=2024.1"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+test = ["radicale>=3.5,<4", "requests>=2.32,<3", "pytest>=8,<10", "ruff>=0.9"]
+
+[project.scripts]
+mango-caldav = "mango_caldav.cli:main"
+mango-caldav-mcp = "mango_caldav.server:main"
