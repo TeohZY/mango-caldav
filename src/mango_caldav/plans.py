@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import re
 import secrets
@@ -6,6 +7,7 @@ import uuid
 
 from . import planning as p
 from .backend import MissingResource
+from .verification import matches
 from .planning import Calendar, a, check, datetime, dt
 from .planning import timedelta as D
 
@@ -207,30 +209,31 @@ def validate_subset(new, selected, op):
 
 
 def equivalent(cal, item):
-    # Account for generated timestamps only. Never adopt arbitrary remote edits.
-    expected = Calendar.from_ical(render(item))
-    actual = copy.deepcopy(cal)
-    for c in (actual, expected):
-        for component in c.subcomponents:
-            component.pop("DTSTAMP", None)
-    return actual.to_ical() == expected.to_ical()
+    return matches(Calendar.from_ical(render(item)), cal)
 
 
 def audit(track):
+    # Workers only read. The caller retains the lock and consumes in plan order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return _audit(track, pool)
+
+
+def _audit(track, pool):
     journal = track["journal"]
     target = copy.deepcopy(journal["target"])
     existing = {item["uid"]: item for item in track["items"]}
     remaining = []
     lines = []
     blocked = False
-    for j in journal["selected"]:
+    reads = {j: pool.submit(current, target["items"][j]) for j in journal["selected"]}
+    for j, read in reads.items():
         x = target["items"][j]
         old = existing.get(x["uid"])
         done = j in journal["done"]
         attempted = journal.get("attempt") == j
         verdict = "其他端已改或状态不符"
         try:
-            cal, _, tag = current(x)
+            cal, _, tag = read.result()
         except MissingResource:
             if journal["op"] == "创建" and not done:
                 remaining.append(j)

@@ -225,3 +225,119 @@ def test_unknown_not_missing(dav, monkeypatch):
     report = call("核查 1", plans)
     assert "结果未知" in report and "确认 " not in report
     assert a.load(plans.STATE) == before
+
+
+@pytest.mark.parametrize(
+    "op,field",
+    [("加", "VALARM"), ("改", "VALARM")]
+    + [("恢复", k) for k in ("VALARM", "SUMMARY", "DTEND", "LOCATION", "DESCRIPTION")],
+)
+def test_incomplete_event(dav, monkeypatch, op, field):
+    add = "加 明天 15:00 阅读 地点=图书馆 备注=借书"
+    if op != "加":
+        commit(add, a)
+        assert "编号：1" in call("明天", a)
+    if op == "恢复":
+        commit("删 1", a)
+        backup = a.load(a.STATE)["trash"]["1"]["data"]
+    code = proposal({"加": add, "改": "改 1 明天 16:00 阅读", "恢复": "恢复 1"}[op], a)
+    writes = []
+
+    def incomplete(method, path, body=b"", headers=None):
+        if method == "PUT":
+            cal = a.Calendar.from_ical(body)
+            event = cal.walk("VEVENT")[0]
+            if field == "VALARM":
+                assert event.walk("VALARM")
+                event.subcomponents = []
+            else:
+                del event[field]
+            body = cal.to_ical()
+            writes.append(path)
+        return backend.dav(method, path, body, headers or {})
+
+    monkeypatch.setattr(a, "dav", incomplete)
+    with pytest.raises(ValueError, match="回读"):
+        call(code, a)
+    assert len(writes) == 1
+    if op == "恢复":
+        assert a.load(a.STATE)["trash"]["1"]["data"] == backup
+
+
+@pytest.mark.parametrize("dur", [60, 0])
+def test_plan_semantics(dur):
+    item = dict(
+        uid="example",
+        title="Test",
+        at="2030-01-01T20:00:00+08:00",
+        dur=dur,
+        alarm=30,
+        off=False,
+    )
+    raw = plans.render(item)
+    normalized = raw.replace(
+        b"UID:", b"LAST-MODIFIED:20260101T000000Z\r\nUID:"
+    ).replace(b":20300101T120000Z", b";TZID=Asia/Shanghai:20300101T200000")
+    assert plans.equivalent(a.Calendar.from_ical(normalized), item)
+    for before, after in [
+        (b"UID:", b"DESCRIPTION:other\r\nUID:"),
+        (b"UID:", b"RRULE:FREQ=DAILY\r\nUID:"),
+        (b"T200000", b"T210000"),
+        (b"STATUS:", b"STATUS:X-"),
+        (b"-PT30M", b"-PT5M"),
+        (
+            b"RELATED=START" if dur else b"RELATED=END",
+            b"RELATED=END" if dur else b"RELATED=START",
+        ),
+        (b"SEQUENCE:0", b"SEQUENCE:1"),
+    ]:
+        changed = normalized.replace(before, after)
+        assert changed != normalized and not plans.equivalent(
+            a.Calendar.from_ical(changed), item
+        )
+
+
+def test_bounded_audit(monkeypatch):
+    import threading
+    monkeypatch.setattr(a, "root", "/tester/calendar/")
+
+    lock = threading.Lock()
+    active = peak = 0
+    seen = []
+
+    def read(method, path):
+        nonlocal active, peak
+        assert method == "GET"
+        with lock:
+            seen.append(path)
+            active += 1
+            peak = max(active, peak)
+        time.sleep(0.01)
+        with lock:
+            active -= 1
+        if path.endswith("/7.ics"):
+            raise TimeoutError
+        raise backend.MissingResource("404")
+
+    monkeypatch.setattr(a, "dav", read)
+    items = [
+        dict(
+            uid=str(i),
+            title="Test",
+            at="2030-01-01T20:00:00+08:00",
+            dur=60,
+            alarm=30,
+            off=False,
+        )
+        for i in range(48)
+    ]
+    journal = dict(
+        target=dict(items=items), op="创建", selected=list(range(48)), done=[]
+    )
+    _, remaining, blocked, lines = plans.audit(dict(items=[], journal=journal))
+    assert len(set(seen)) == len(seen) == 48 and 1 < peak <= 4
+    assert blocked and remaining == [i for i in range(48) if i != 7]
+    assert [int(line.split(".")[0]) for line in lines.splitlines()] == list(
+        range(1, 49)
+    )
+    assert "读取失败" in lines.splitlines()[7]

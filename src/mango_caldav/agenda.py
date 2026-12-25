@@ -14,6 +14,7 @@ import recurring_ical_events as rec
 from icalendar import Alarm, Calendar, Event
 
 from . import places, report
+from .verification import matches
 from .backend import dav, home, root
 
 Z = ZoneInfo("Asia/Shanghai")
@@ -178,6 +179,15 @@ def clean():
 
 def view(t):
     return datetime.fromtimestamp(t, Z).strftime("%m-%d %H:%M")
+
+
+def verify_event(path, expected):
+    try:
+        actual = Calendar.from_ical(dav("GET", path)[0])
+        valid = matches(Calendar.from_ical(expected), actual)
+    except Exception as exc:
+        raise ValueError("已提交但回读失败，请检查日历，不要重复提交。") from exc
+    check(valid, "已提交但回读不符，请检查日历，不要重复提交。")
 
 
 def execute(cmd, channel, source):
@@ -430,11 +440,7 @@ def execute(cmd, channel, source):
             raw,
             {"Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*"},
         )
-        back = Calendar.from_ical(dav("GET", path)[0]).walk("VEVENT")[0]
-        check(
-            str(back["UID"]) == str(ev["UID"]) and dt(back.start) == dt(ev.start),
-            "恢复结果需核对，请重新查询。",
-        )
+        verify_event(path, raw)
         del trash[rid]
         save(STATE, st)
         return "♻️ 已恢复：" + item["label"]
@@ -478,23 +484,17 @@ def execute(cmd, channel, source):
             al.add("description", t)
             al.add("trigger", -timedelta(minutes=x[3]))
             ev.add_component(al)
+        raw = cal.to_ical()
         dav(
             "PUT",
             path,
-            cal.to_ical(),
+            raw,
             {
                 "Content-Type": "text/calendar; charset=utf-8",
                 **({"If-Match": tag} if target else {"If-None-Match": "*"}),
             },
         )
-        back = Calendar.from_ical(dav("GET", path)[0]).walk("VEVENT")[0]
-        check(
-            places.read(back) == places.read(ev)
-            and dt(back.start) == a
-            and dt(back.end) == b
-            and str(back["SUMMARY"]) == t,
-            "已提交但回读不符，请检查日历。",
-        )
+        verify_event(path, raw)
     return (
         {"加": "✅ 已创建", "删": "🗑️ 已删除", "改": "✏️ 已修改"}[op]
         + "："
