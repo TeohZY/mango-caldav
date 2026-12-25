@@ -12,6 +12,8 @@ A single-user CalDAV toolkit for AI assistants. Includes a Chinese CLI, a local 
 
 **适用环境**：单人、Linux、Python 3.11+，固定北京时间 `Asia/Shanghai`。已有一个同时允许 `VEVENT` 和 `VTODO` 的 CalDAV 集合，支持 Basic Auth、REPORT 和 ETag 条件写入。用 Radicale 3.x 测试，其他服务未验证。建议先新建测试日历。原生 Windows 请使用 WSL。提醒由同步客户端处理，不含独立推送、邮件、微信、复盘或笔记服务。
 
+**可选独立扩展**：[Insights · 生活决策与经验复用](extensions/insights/) 支持本地比价、订阅价值、经验草稿和实际投入分析。单独安装，不连接 CalDAV，不改变上述功能。
+
 ## 1. 安装
 
 ```bash
